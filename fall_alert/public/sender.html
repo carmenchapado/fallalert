@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0a0e1a">
+    <title>FallAlert · Sender</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+
+    <header class="header">
+        <div class="brand">
+            <div class="logo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>
+            </div>
+            <div>
+                <h1>FallAlert</h1>
+                <div class="role">Sender</div>
+            </div>
+        </div>
+        <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
+    </header>
+
+    <section class="card">
+        <div class="card-title">Your name</div>
+        <div class="name-row">
+            <div class="avatar" id="avatar">?</div>
+            <input class="input" id="nameInput" placeholder="e.g. Carmen" maxlength="20" autocomplete="off">
+        </div>
+    </section>
+
+    <section class="card monitor">
+        <div class="ring" id="ring">
+            <div>
+                <div class="ring-value" id="ringValue">--</div>
+                <div class="ring-unit">m/s²</div>
+            </div>
+        </div>
+        <div class="monitor-status" id="monitorStatus">Detection off</div>
+        <div class="monitor-sub" id="monitorSub">Tap “Start fall detection” to begin</div>
+        <button class="btn btn-primary" id="detectButton">▶ Start fall detection</button>
+        <button class="btn btn-ghost" id="crashButton">🧪 Simulate fall</button>
+    </section>
+
+    <section class="banner hidden" id="alertBanner"></section>
+
+    <!-- What happened to the last alert on the network: sends, timeouts, retransmissions, ACKs -->
+    <section class="card hidden" id="deliveryCard">
+        <div class="card-title"><span>Delivery log</span><span>ACK · timeout · retransmission</span></div>
+        <div class="timeline" id="timeline"></div>
+    </section>
+
+    <section class="card">
+        <div class="card-title">Who gets your alerts</div>
+        <div class="people" id="people"><span class="empty">Nobody connected yet</span></div>
+    </section>
+
+    <section id="netCard"></section>
+
+    <section class="card">
+        <div class="info">
+            <div class="info-icon">📍</div>
+            <div class="info-text">
+                <div class="info-label">Your location</div>
+                <div class="info-value" id="gpsStatus">Not requested yet</div>
+            </div>
+        </div>
+        <div class="info">
+            <div class="info-icon">🕒</div>
+            <div class="info-text">
+                <div class="info-label">Local time (San Diego)</div>
+                <div class="info-value" id="clock">--</div>
+            </div>
+        </div>
+    </section>
+
+    <p class="footer-note">Keep this page open with the screen on while monitoring.</p>
+</div>
+
+<!-- "Are you okay?" screen -->
+<div class="overlay question hidden" id="questionOverlay">
+    <div class="overlay-inner">
+        <div class="big-icon">⚠️</div>
+        <h2>Are you okay?</h2>
+        <p id="questionReason">We detected a possible fall.</p>
+        <div class="countdown">
+            <svg viewBox="0 0 120 120">
+                <circle class="track" cx="60" cy="60" r="52"></circle>
+                <circle class="bar" id="countdownBar" cx="60" cy="60" r="52"></circle>
+            </svg>
+            <div class="countdown-number" id="countdownNumber">15</div>
+        </div>
+        <p>If you don't answer, your contacts will be alerted automatically.</p>
+        <button class="btn btn-success" id="okButton">✓ I'm OK</button>
+        <button class="btn btn-danger" id="helpButton">🆘 I need help</button>
+    </div>
+</div>
+
+<script src="/static/net.js"></script>
+<script>
+    // ===================== Settings =====================
+    const TIME_ZONE = "America/Los_Angeles";  // shown times are San Diego time
+
+    // Fall = strong impact followed by stillness
+    const SPIKE_THRESHOLD = 25;        // m/s^2 (at rest the phone reads ~9.8)
+    const SETTLE_MS = 1500;            // ignore tumbling/bounces after the last impact
+    const STILLNESS_WINDOW_MS = 2500;  // then the phone must stay still this long
+    const STILLNESS_RANGE = 2;         // max variation (max - min) to count as still
+
+    // Violent shaking = many strong peaks, sustained in time
+    const SHAKE_THRESHOLD = 30;        // m/s^2, stronger than normal walking/running
+    const SHAKE_WINDOW_MS = 3000;      // look at the last 3 seconds
+    const SHAKE_MIN_PEAKS = 12;        // at least this many peaks in that window...
+    const SHAKE_MIN_SPAN_MS = 2000;    // ...spread over at least 2 seconds
+
+    const QUESTION_SECONDS = 15;       // time to answer "Are you okay?"
+    const COOLDOWN_MS = 5000;          // ignore new detections right after one
+    const ACCEL_SEND_MS = 100;         // send the live chart value 10 times per second
+    const NO_ACK_WARNING_MS = 10000;   // warn if nobody confirms in this time
+
+    // Reliable delivery of crash_alert (ARQ, like TCP):
+    // timeout computed from the measured RTT, doubled after every retransmission.
+    const DEFAULT_ALERT_TIMEOUT_MS = 3000;  // used before we have any RTT sample
+    const MIN_ALERT_TIMEOUT_MS = 1000;      // same minimum as TCP (RFC 6298)
+    const MAX_ALERT_TIMEOUT_MS = 8000;
+    const MAX_ALERT_RETRIES = 5;
+
+    // ===================== Elements =====================
+    const $ = (id) => document.getElementById(id);
+    const nameInput = $("nameInput");
+
+    const deviceId = "sender_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+
+    // ===================== Time formatting =====================
+    function formatTime(date) {
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit", second: "2-digit"
+        }).format(date);
+    }
+    function formatDate(date) {
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric"
+        }).format(date);
+    }
+    setInterval(() => {
+        const now = new Date();
+        $("clock").textContent = formatTime(now) + " · " + formatDate(now);
+    }, 1000);
+
+    // ===================== Name =====================
+    try { nameInput.value = localStorage.getItem("fallalert_name") || ""; } catch (e) {}
+    function getName() { return nameInput.value.trim() || "No name"; }
+    function updateAvatar() { $("avatar").textContent = (nameInput.value.trim()[0] || "?").toUpperCase(); }
+    updateAvatar();
+    nameInput.oninput = updateAvatar;
+    nameInput.onchange = function () {
+        try { localStorage.setItem("fallalert_name", nameInput.value.trim()); } catch (e) {}
+        sendRegister();
+    };
+
+    // ===================== Connection (net.js: reconnects, RTT, heartbeat) =====================
+    function registerMessage() {
+        return { type: "register", role: "sender", device_id: deviceId, name: getName() };
+    }
+
+    const net = FallNet.createConnection({
+        register: registerMessage,
+        onMessage: handleMessage,
+        onOpen: onConnectionBack,
+        onClose: function (reason) {
+            if (currentAlert && !currentAlert.done) logStep("bad", "📡", "Connection lost: " + reason);
+        }
+    });
+    FallNet.mountNetworkCard($("netCard"), net, {
+        extraLabel: "alert RTO",
+        extra: () => FallNet.formatMs(alertTimeout())
+    });
+
+    // important = keep it and send it later if we are offline right now
+    function send(message, important) {
+        return net.send(message, important);
+    }
+
+    function sendRegister() {
+        send(registerMessage());
+    }
+
+    function handleMessage(message) {
+        if (message.type === "clients") {
+            renderPeople(message.clients.filter((c) => c.role === "receiver"));
+        }
+        if (message.type === "ack" && currentAlert && message.event_id === currentAlert.eventId) {
+            onAck(message);
+        }
+    }
+
+    function renderPeople(receivers) {
+        const box = $("people");
+        box.innerHTML = "";
+        if (receivers.length === 0) {
+            box.innerHTML = '<span class="empty">⚠️ No receivers connected — nobody would get an alert</span>';
+            return;
+        }
+        receivers.forEach((r) => {
+            const chip = document.createElement("span");
+            chip.className = "chip receiver";
+            chip.textContent = "👤 " + r.name;
+            box.appendChild(chip);
+        });
+    }
+
+    // ===================== Sound on this phone =====================
+    let audioContext = null;
+    function unlockAudio() {
+        if (!audioContext) {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        audioContext.resume();
+    }
+    function beep(frequency, seconds) {
+        if (!audioContext) return;
+        const osc = audioContext.createOscillator();
+        const gain = audioContext.createGain();
+        osc.type = "sine";
+        osc.frequency.value = frequency;
+        gain.gain.value = 0.35;
+        osc.connect(gain);
+        gain.connect(audioContext.destination);
+        osc.start();
+        osc.stop(audioContext.currentTime + seconds);
+    }
+
+    // ===================== Keep the screen on =====================
+    let wakeLock = null;
+    async function keepScreenOn() {
+        try {
+            if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+        } catch (e) { /* not supported: user must keep the screen on */ }
+    }
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && detecting) keepScreenOn();
+    });
+
+    // ===================== GPS =====================
+    let lastPosition = null;  // { latitude, longitude, accuracy }
+    let geoWatch = null;
+
+    function startLocation() {
+        if (geoWatch !== null) return;
+        if (!navigator.geolocation) {
+            $("gpsStatus").textContent = "Not supported on this device";
+            return;
+        }
+        $("gpsStatus").textContent = "Searching…";
+        geoWatch = navigator.geolocation.watchPosition(
+            function (pos) {
+                lastPosition = {
+                    latitude: pos.coords.latitude,
+                    longitude: pos.coords.longitude,
+                    accuracy: Math.round(pos.coords.accuracy)
+                };
+                $("gpsStatus").textContent =
+                    lastPosition.latitude.toFixed(5) + ", " + lastPosition.longitude.toFixed(5) +
+                    "  (±" + lastPosition.accuracy + " m)";
+            },
+            function (error) {
+                $("gpsStatus").textContent = "Unavailable: " + error.message;
+            },
+            { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 }
+        );
+    }
+
+    function mapsUrl(lat, lng) {
+        return "https://www.google.com/maps/search/?api=1&query=" + lat + "," + lng;
+    }
+
+    // ===================== Detection =====================
+    let detecting = false;
+
+    // fall (impact + stillness)
+    let watching = false;
+    let spikeTime = 0;
+    let peak = 0;
+    let windowMin = Infinity;
+    let windowMax = -Infinity;
+    let stillnessTimer = null;
+
+    // shaking
+    let shakePeaks = [];   // times of strong peaks in the last few seconds
+    let wasAbove = false;
+    let shakeMax = 0;
+
+    let lastTrigger = 0;
+    let intervalMax = 0;   // biggest value since the last chart update
+    let accelSeq = 0;      // sequence number of the live accel messages
+
+    function magnitude(acc) {
+        return Math.sqrt(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+    }
+
+    function onMotion(event) {
+        const acc = event.accelerationIncludingGravity;
+        if (!acc || acc.x === null) return;
+        const mag = magnitude(acc);
+        const now = Date.now();
+        intervalMax = Math.max(intervalMax, mag);
+
+        if (question || now - lastTrigger < COOLDOWN_MS) return;
+
+        // --- violent shaking ---
+        const above = mag > SHAKE_THRESHOLD;
+        if (above && !wasAbove) shakePeaks.push(now);
+        wasAbove = above;
+        shakePeaks = shakePeaks.filter((t) => now - t <= SHAKE_WINDOW_MS);
+        shakeMax = shakePeaks.length ? Math.max(shakeMax, mag) : 0;
+        if (shakePeaks.length >= SHAKE_MIN_PEAKS &&
+            now - shakePeaks[0] >= SHAKE_MIN_SPAN_MS) {
+            const strongest = shakeMax;
+            resetDetection();
+            startQuestion("shaking", strongest);
+            return;
+        }
+
+        // --- fall: impact, then stillness ---
+        if (mag > SPIKE_THRESHOLD) {
+            // Strong reading: (re)start watching from this impact. Several strong
+            // readings close together count as one impact, so the stillness check
+            // always starts SETTLE_MS after the LAST strong reading
+            // (this also covers running and then falling).
+            const sameImpact = watching && now - spikeTime < SETTLE_MS;
+            peak = sameImpact ? Math.max(peak, mag) : mag;
+            watching = true;
+            spikeTime = now;
+            windowMin = Infinity;
+            windowMax = -Infinity;
+            setMonitor("watching");
+            clearTimeout(stillnessTimer);
+            stillnessTimer = setTimeout(checkStillness, SETTLE_MS + STILLNESS_WINDOW_MS);
+            return;
+        }
+        if (!watching || now - spikeTime < SETTLE_MS) return;  // nothing to do / bounces
+        windowMin = Math.min(windowMin, mag);
+        windowMax = Math.max(windowMax, mag);
+    }
+
+    function checkStillness() {
+        if (!watching) return;  // cancelled meanwhile (e.g. shaking was detected)
+        watching = false;
+        const gotReadings = windowMax !== -Infinity;
+        if (gotReadings && windowMax - windowMin < STILLNESS_RANGE) {
+            startQuestion("impact", peak);
+        } else if (!question) {
+            setMonitor("active");  // kept moving (running, stairs...): not a fall
+        }
+    }
+
+    function resetDetection() {
+        watching = false;
+        clearTimeout(stillnessTimer);
+        shakePeaks = [];
+        wasAbove = false;
+        shakeMax = 0;
+    }
+
+    function setMonitor(state) {
+        const ring = $("ring");
+        ring.className = "ring" + (state === "off" ? "" : " " + state);
+        const texts = {
+            off: ["Detection off", "Tap “Start fall detection” to begin"],
+            active: ["Monitoring", "A fall or violent shaking will trigger a check"],
+            watching: ["Impact detected", "Checking if you stay still…"]
+        };
+        $("monitorStatus").textContent = texts[state][0];
+        $("monitorSub").textContent = texts[state][1];
+    }
+
+    // Live value for the receivers' chart and for the ring.
+    // Each one carries a sequence number, so receivers can count lost messages.
+    setInterval(function () {
+        if (!detecting || intervalMax === 0) return;  // no sensor reading yet
+        const value = Math.round(intervalMax * 10) / 10;
+        $("ringValue").textContent = value.toFixed(1);
+        accelSeq += 1;
+        send({ type: "accel", device_id: deviceId, name: getName(), seq: accelSeq, mag: value });
+        intervalMax = 0;
+    }, ACCEL_SEND_MS);
+
+    $("detectButton").onclick = function () {
+        if (detecting) {
+            stopDetection();
+            return;
+        }
+        unlockAudio();
+        startLocation();
+        if (typeof DeviceMotionEvent !== "undefined" &&
+            typeof DeviceMotionEvent.requestPermission === "function") {
+            // iPhone: must ask, and only right after a tap
+            DeviceMotionEvent.requestPermission().then(function (answer) {
+                if (answer === "granted") startDetection();
+                else $("monitorSub").textContent = "Motion permission denied. Close the tab and open the link again.";
+            }).catch(function () {
+                $("monitorSub").textContent = "Motion permission error (the page must be opened with https)";
+            });
+        } else if (typeof DeviceMotionEvent !== "undefined") {
+            startDetection();  // Android: no prompt needed
+        } else {
+            $("monitorSub").textContent = "This device has no motion sensor";
+        }
+    };
+
+    function startDetection() {
+        detecting = true;
+        window.addEventListener("devicemotion", onMotion);
+        keepScreenOn();
+        setMonitor("active");
+        $("detectButton").textContent = "■ Stop detection";
+        $("detectButton").className = "btn btn-ghost";
+    }
+
+    function stopDetection() {
+        detecting = false;
+        window.removeEventListener("devicemotion", onMotion);
+        resetDetection();
+        if (wakeLock) { wakeLock.release(); wakeLock = null; }
+        setMonitor("off");
+        $("ringValue").textContent = "--";
+        $("detectButton").textContent = "▶ Start fall detection";
+        $("detectButton").className = "btn btn-primary";
+    }
+
+    $("crashButton").onclick = function () {
+        unlockAudio();
+        startLocation();
+        startQuestion("simulated", null);
+    };
+
+    // ===================== "Are you okay?" =====================
+    let question = null;  // the check currently on screen
+    const CIRCLE = 2 * Math.PI * 52;
+    $("countdownBar").style.strokeDasharray = CIRCLE;
+
+    const causeText = {
+        impact: "We detected a hard impact and then no movement.",
+        shaking: "We detected violent, continuous shaking.",
+        simulated: "This is a simulated fall (test button)."
+    };
+
+    function startQuestion(cause, acceleration) {
+        if (question) return;
+        lastTrigger = Date.now();
+        const now = new Date();
+        question = {
+            eventId: "fall_" + now.getTime(),
+            cause: cause,
+            acceleration: acceleration === null ? null : Math.round(acceleration * 10) / 10,
+            detectedAt: now,
+            endsAt: now.getTime() + QUESTION_SECONDS * 1000,
+            timer: null,
+            lastSecond: null
+        };
+
+        // Heads-up for the receivers: possible fall, waiting for an answer
+        send({
+            type: "possible_fall",
+            event_id: question.eventId,
+            device_id: deviceId,
+            name: getName(),
+            cause: cause,
+            acceleration: question.acceleration,
+            countdown_s: QUESTION_SECONDS,
+            timestamp: now.toISOString()
+        }, true);
+
+        $("questionReason").textContent = causeText[cause];
+        $("questionOverlay").classList.remove("hidden");
+        question.timer = setInterval(tickQuestion, 200);
+        tickQuestion();
+    }
+
+    function tickQuestion() {
+        const left = Math.max(0, question.endsAt - Date.now());
+        const seconds = Math.ceil(left / 1000);
+        $("countdownNumber").textContent = seconds;
+        $("countdownBar").style.strokeDashoffset = CIRCLE * (1 - left / (QUESTION_SECONDS * 1000));
+        if (seconds !== question.lastSecond) {
+            question.lastSecond = seconds;
+            beep(seconds <= 5 ? 1046 : 784, 0.18);
+            if (navigator.vibrate) navigator.vibrate(200);
+        }
+        if (left <= 0) answerQuestion("no_response");
+    }
+
+    $("okButton").onclick = () => answerQuestion("ok");
+    $("helpButton").onclick = () => answerQuestion("help_requested");
+
+    function answerQuestion(answer) {
+        if (!question) return;
+        const q = question;
+        clearInterval(q.timer);
+        question = null;
+        lastTrigger = Date.now();
+        $("questionOverlay").classList.add("hidden");
+        if (navigator.vibrate) navigator.vibrate(0);
+        setMonitor(detecting ? "active" : "off");
+
+        if (answer === "ok") {
+            send({ type: "fall_cancelled", event_id: q.eventId, device_id: deviceId,
+                   name: getName(), timestamp: new Date().toISOString() }, true);
+            showBanner("ok", "✓ Glad you're OK", "No alert was sent. Your contacts were told you're fine.");
+            return;
+        }
+        sendCrashAlert(q, answer);
+    }
+
+    // ===================== Sending the alert reliably (ACK + retransmission) =====================
+    let currentAlert = null;
+
+    // Timeout before resending the alert. The ACK crosses the server twice
+    // (sender -> server -> receiver -> server -> sender), so we use about
+    // 2 x our own RTT, plus 4 x its variation, like TCP's RTO = SRTT + 4·RTTVAR.
+    function alertTimeout() {
+        const r = net.rtt;
+        if (r.srtt === null) return DEFAULT_ALERT_TIMEOUT_MS;
+        const value = 2 * r.srtt + 4 * r.rttvar;
+        return Math.min(MAX_ALERT_TIMEOUT_MS, Math.max(MIN_ALERT_TIMEOUT_MS, value));
+    }
+
+    function sendCrashAlert(q, reason) {
+        const lat = lastPosition ? lastPosition.latitude : null;
+        const lng = lastPosition ? lastPosition.longitude : null;
+        const alert = {
+            type: "crash_alert",
+            event_id: q.eventId,
+            device_id: deviceId,
+            name: getName(),
+            timestamp: q.detectedAt.toISOString(),
+            reason: reason,
+            cause: q.cause,
+            acceleration: q.acceleration,
+            latitude: lat,
+            longitude: lng,
+            accuracy: lastPosition ? lastPosition.accuracy : null,
+            maps_url: lat !== null ? mapsUrl(lat, lng) : null,
+            attempt: 1
+        };
+        if (currentAlert) clearTimeout(currentAlert.retryTimer);
+        currentAlert = {
+            eventId: q.eventId,
+            acks: new Map(),       // receiver name -> attempt it confirmed
+            sentAt: new Date(),
+            startMs: Date.now(),
+            attemptSentAt: {},     // attempt number -> time it was sent
+            attempt: 1,
+            timeout: alertTimeout(),
+            queued: false,
+            waiting: false,        // a timeout happened while offline
+            done: false,
+            payload: alert,
+            retryTimer: null,
+            steps: []
+        };
+        $("timeline").innerHTML = "";
+        $("deliveryCard").classList.remove("hidden");
+
+        const sentNow = send(alert, true);
+        if (sentNow) {
+            currentAlert.attemptSentAt[1] = Date.now();
+            logStep("send", "➜", "crash_alert sent (attempt 1) · waiting for an ACK, timeout " +
+                FallNet.formatMs(currentAlert.timeout) + " (≈ 2 × RTT)");
+            armRetry();
+        } else {
+            currentAlert.queued = true;
+            logStep("bad", "📡", "No connection: alert queued, it will be sent when the connection returns");
+        }
+        renderAlertBanner();
+        setTimeout(renderAlertBanner, NO_ACK_WARNING_MS + 100);
+    }
+
+    function armRetry() {
+        clearTimeout(currentAlert.retryTimer);
+        currentAlert.retryTimer = setTimeout(onAlertTimeout, currentAlert.timeout);
+    }
+
+    function onAlertTimeout() {
+        const a = currentAlert;
+        if (!a || a.done) return;
+        logStep("timeout", "⏱", "Timeout: no ACK after " + FallNet.formatMs(a.timeout));
+        if (a.attempt > MAX_ALERT_RETRIES) {
+            a.done = true;
+            logStep("bad", "✗", "Gave up after " + a.attempt + " attempts. Nobody confirmed the alert.");
+            renderAlertBanner();
+            return;
+        }
+        if (!net.online) {
+            a.waiting = true;
+            logStep("bad", "📡", "Offline: the retransmission will go out when the connection returns");
+            return;
+        }
+        retransmit();
+    }
+
+    function retransmit() {
+        const a = currentAlert;
+        a.attempt += 1;
+        a.timeout = Math.min(MAX_ALERT_TIMEOUT_MS, a.timeout * 2);  // exponential backoff
+        a.payload.attempt = a.attempt;
+        if (send(a.payload, false)) {
+            a.attemptSentAt[a.attempt] = Date.now();
+            logStep("retransmit", "↻", "Retransmission: crash_alert attempt " + a.attempt +
+                " (same event_id) · next timeout " + FallNet.formatMs(a.timeout) + " (backoff ×2)");
+            armRetry();
+        } else {
+            a.waiting = true;
+        }
+    }
+
+    // Called by net.js every time the connection opens (it already sent the outbox).
+    function onConnectionBack() {
+        const a = currentAlert;
+        if (!a || a.done) return;
+        if (a.queued) {
+            a.queued = false;
+            a.attemptSentAt[a.attempt] = Date.now();
+            logStep("send", "➜", "Connection is back: queued crash_alert sent (attempt " + a.attempt + ")");
+            armRetry();
+        } else if (a.waiting) {
+            a.waiting = false;
+            logStep("send", "📶", "Connection is back");
+            retransmit();
+        }
+        renderAlertBanner();
+    }
+
+    function onAck(message) {
+        const a = currentAlert;
+        const name = message.name || "Someone";
+        const attempt = message.attempt || null;
+        const copySentAt = attempt ? a.attemptSentAt[attempt] : null;
+        const took = copySentAt ? " · " + FallNet.formatMs(Date.now() - copySentAt) + " after that copy was sent" : "";
+        if (a.acks.has(name)) {
+            logStep("dup", "≡", "Duplicate ACK from " + name + (attempt ? " (attempt " + attempt + ")" : "") +
+                ": this receiver already confirmed");
+            return;
+        }
+        a.acks.set(name, attempt);
+        logStep("ack", "✓", "ACK from " + name + (attempt ? " for attempt " + attempt : "") + took);
+        if (!a.done) {
+            a.done = true;
+            a.waiting = false;
+            clearTimeout(a.retryTimer);
+        }
+        renderAlertBanner();
+    }
+
+    function logStep(kind, icon, text) {
+        const a = currentAlert;
+        if (!a) return;
+        const seconds = (Date.now() - a.startMs) / 1000;
+        const row = document.createElement("div");
+        row.className = "step " + kind;
+        const time = document.createElement("span");
+        time.className = "step-time";
+        time.textContent = "+" + seconds.toFixed(2) + " s";
+        const i = document.createElement("span");
+        i.textContent = icon;
+        const t = document.createElement("span");
+        t.textContent = text;
+        row.append(time, i, t);
+        $("timeline").appendChild(row);
+    }
+
+    function renderAlertBanner() {
+        if (!currentAlert) return;
+        const time = formatTime(currentAlert.sentAt);
+        const names = Array.from(currentAlert.acks.keys());
+        const tries = currentAlert.attempt > 1 ? " · " + currentAlert.attempt + " attempts" : "";
+        if (names.length > 0) {
+            showBanner("ok", "✓ Help is on the way",
+                "Received by " + names.join(", ") + " · alert sent at " + time + tries);
+        } else if (currentAlert.queued && !net.online) {
+            showBanner("bad", "📡 No connection",
+                "The alert will be sent as soon as the connection comes back.");
+        } else if (currentAlert.done) {
+            showBanner("bad", "⚠️ Nobody has confirmed",
+                "Alert sent at " + time + tries + ". Call someone if you can.");
+        } else if (Date.now() - currentAlert.sentAt.getTime() > NO_ACK_WARNING_MS) {
+            showBanner("bad", "⚠️ Nobody has confirmed yet",
+                "Alert sent at " + time + tries + ". Call someone if you can.");
+        } else {
+            showBanner("warn", "🚨 Alert sent",
+                "Sent at " + time + " · waiting for confirmation…" + tries);
+        }
+    }
+
+    function showBanner(kind, title, detail) {
+        const banner = $("alertBanner");
+        banner.className = "banner " + kind;
+        banner.innerHTML = "";
+        const text = document.createElement("div");
+        text.textContent = title;
+        const small = document.createElement("small");
+        small.textContent = detail;
+        text.appendChild(small);
+        banner.appendChild(text);
+    }
+</script>
+</body>
+</html>

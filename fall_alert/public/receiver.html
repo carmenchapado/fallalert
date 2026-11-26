@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#0a0e1a">
+    <title>FallAlert · Receiver</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+
+    <header class="header">
+        <div class="brand">
+            <div class="logo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>
+            </div>
+            <div>
+                <h1>FallAlert</h1>
+                <div class="role">Receiver</div>
+            </div>
+        </div>
+        <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
+    </header>
+
+    <section class="card">
+        <div class="card-title">Your name</div>
+        <div class="name-row">
+            <div class="avatar" id="avatar">?</div>
+            <input class="input" id="nameInput" placeholder="e.g. Nico" maxlength="20" autocomplete="off">
+        </div>
+    </section>
+
+    <!-- Phones only allow sound after a tap on the page -->
+    <button class="btn btn-danger" id="soundButton">🔔 Enable alarm sound</button>
+
+    <div id="possibleBox"></div>
+
+    <section class="card">
+        <div class="card-title"><span>Live motion</span><span>m/s² · packet loss</span></div>
+        <div class="chart-wrap"><canvas id="chart"></canvas></div>
+        <div class="chart-legend" id="legend"><span class="empty">Waiting for a sender to start detection…</span></div>
+    </section>
+
+    <section class="card">
+        <div class="card-title">Connected now</div>
+        <div class="people" id="people"><span class="empty">Nobody connected yet</span></div>
+    </section>
+
+    <section id="netCard"></section>
+
+    <section class="card">
+        <div class="card-title">Activity</div>
+        <div class="feed" id="feed"><span class="empty">No events yet</span></div>
+    </section>
+
+    <p class="footer-note">Times shown in San Diego time · keep this page open with the screen on.</p>
+</div>
+
+<!-- Full screen alarm -->
+<div class="overlay alarm hidden" id="alarmOverlay">
+    <div class="overlay-inner">
+        <div class="big-icon">🚨</div>
+        <h2 id="alarmTitle">Someone has fallen</h2>
+        <p id="alarmReason"></p>
+
+        <div class="card">
+            <div class="card-title">When</div>
+            <div class="time-block">
+                <span class="time-big" id="alarmTime">--</span>
+                <span class="time-date" id="alarmDate"></span>
+                <span class="time-ago" id="alarmAgo"></span>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-title">Where</div>
+            <div id="alarmLocation"></div>
+        </div>
+
+        <p id="soundOffNote" class="hidden">🔇 Sound is off on this phone. Tap “Enable alarm sound” next time.</p>
+        <button class="btn btn-ghost" id="silenceButton">🔕 Silence alarm</button>
+        <button class="btn btn-ghost" id="dismissButton">Close</button>
+    </div>
+</div>
+
+<script src="/static/net.js"></script>
+<script>
+    // ===================== Settings =====================
+    const TIME_ZONE = "America/Los_Angeles";   // San Diego time
+    const ALARM_DURATION_MS = 60000;           // alarm stops by itself after 1 minute
+    const CHART_SECONDS = 15;                  // how much history the chart shows
+    const LOSS_WINDOW_MS = 10000;              // packet loss is measured over the last 10 s
+    const SPIKE_THRESHOLD = 25;                // same values as the sender, drawn on the chart
+    const SHAKE_THRESHOLD = 30;
+    const COLORS = ["#4f8cff", "#ffb020", "#2ed47a", "#9b7bff", "#ff6b9a"];
+
+    const $ = (id) => document.getElementById(id);
+    const nameInput = $("nameInput");
+    const deviceId = "receiver_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+
+    function escapeHtml(text) {
+        const div = document.createElement("div");
+        div.textContent = String(text);
+        return div.innerHTML;
+    }
+
+    // ===================== Time formatting =====================
+    function formatTime(date) {
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: TIME_ZONE, hour: "numeric", minute: "2-digit", second: "2-digit"
+        }).format(date);
+    }
+    function formatDate(date) {
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: TIME_ZONE, weekday: "short", month: "short", day: "numeric"
+        }).format(date);
+    }
+    function timeAgo(date) {
+        const s = Math.max(0, Math.round((Date.now() - date.getTime()) / 1000));
+        if (s < 5) return "just now";
+        if (s < 60) return s + " s ago";
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + " min ago";
+        return Math.floor(m / 60) + " h ago";
+    }
+
+    // ===================== Name =====================
+    try { nameInput.value = localStorage.getItem("fallalert_name") || ""; } catch (e) {}
+    function getName() { return nameInput.value.trim() || "No name"; }
+    function updateAvatar() { $("avatar").textContent = (nameInput.value.trim()[0] || "?").toUpperCase(); }
+    updateAvatar();
+    nameInput.oninput = updateAvatar;
+    nameInput.onchange = function () {
+        try { localStorage.setItem("fallalert_name", nameInput.value.trim()); } catch (e) {}
+        sendRegister();
+    };
+
+    // ===================== Connection (net.js: reconnects, RTT, heartbeat) =====================
+    function registerMessage() {
+        return { type: "register", role: "receiver", device_id: deviceId, name: getName() };
+    }
+
+    const net = FallNet.createConnection({
+        register: registerMessage,
+        onMessage: handleMessage
+    });
+    FallNet.mountNetworkCard($("netCard"), net);
+
+    function send(message) {
+        net.send(message, false);
+    }
+
+    function sendRegister() {
+        send(registerMessage());
+    }
+
+    function handleMessage(message) {
+        switch (message.type) {
+            case "clients": renderPeople(message.clients); break;
+            case "accel": addChartPoint(message); break;
+            case "possible_fall": onPossibleFall(message); break;
+            case "fall_cancelled": onFallCancelled(message); break;
+            case "crash_alert": onCrashAlert(message); break;
+        }
+    }
+
+    function renderPeople(clients) {
+        const box = $("people");
+        box.innerHTML = "";
+        if (clients.length === 0) {
+            box.innerHTML = '<span class="empty">Nobody connected yet</span>';
+            return;
+        }
+        clients.forEach((c) => {
+            const chip = document.createElement("span");
+            chip.className = "chip " + c.role;
+            chip.innerHTML = (c.role === "sender" ? "📱 " : "👤 ") + escapeHtml(c.name) +
+                ' <span class="tag">' + (c.role === "sender" ? "sender" : "receiver") + "</span>";
+            box.appendChild(chip);
+        });
+    }
+
+    // ===================== Sound =====================
+    let audioContext = null;
+    let alarmInterval = null;
+    let alarmTimeout = null;
+
+    $("soundButton").onclick = function () {
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        audioContext.resume();
+        beep(660, 0.15);
+        keepScreenOn();
+        $("soundButton").textContent = "🔔 Alarm sound on";
+        $("soundButton").className = "btn btn-ghost";
+        $("soundButton").disabled = true;
+    };
+
+    function beep(frequency, seconds, type) {
+        if (!audioContext) return;
+        const osc = audioContext.createOscillator();
+        const gain = audioContext.createGain();
+        osc.type = type || "square";
+        osc.frequency.value = frequency;
+        gain.gain.value = 0.3;
+        osc.connect(gain);
+        gain.connect(audioContext.destination);
+        osc.start();
+        osc.stop(audioContext.currentTime + seconds);
+    }
+
+    function chime() {  // soft sound for "possible fall"
+        beep(784, 0.15, "sine");
+        setTimeout(() => beep(1046, 0.25, "sine"), 180);
+        if (navigator.vibrate) navigator.vibrate(300);
+    }
+
+    function startAlarm() {
+        if (alarmInterval) return;
+        let high = true;
+        alarmInterval = setInterval(function () {
+            beep(high ? 880 : 660, 0.25);
+            high = !high;
+        }, 300);
+        if (navigator.vibrate) navigator.vibrate([500, 200, 500, 200, 500, 200, 500]);
+        alarmTimeout = setTimeout(stopAlarm, ALARM_DURATION_MS);
+        $("soundOffNote").classList.toggle("hidden", !!audioContext);
+    }
+
+    function stopAlarm() {
+        clearInterval(alarmInterval);
+        clearTimeout(alarmTimeout);
+        alarmInterval = null;
+        if (navigator.vibrate) navigator.vibrate(0);
+    }
+
+    $("silenceButton").onclick = stopAlarm;
+    $("dismissButton").onclick = function () {
+        stopAlarm();
+        $("alarmOverlay").classList.add("hidden");
+        shownAlert = null;
+    };
+
+    let wakeLock = null;
+    async function keepScreenOn() {
+        try {
+            if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+        } catch (e) {}
+    }
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && audioContext) keepScreenOn();
+    });
+
+    // ===================== Events =====================
+    const events = [];             // activity feed, newest first
+    const possibleFalls = {};      // event_id -> { name, endsAt, state }
+    const seenAlerts = new Set();  // so a repeated alert does not ring twice
+    let shownAlert = null;
+
+    const causeText = {
+        impact: "hard impact, then no movement",
+        shaking: "violent shaking",
+        simulated: "simulated fall (test)"
+    };
+
+    function addEvent(kind, icon, title, detail, date) {
+        events.unshift({ kind, icon, title, detail, date });
+        if (events.length > 30) events.pop();
+        renderFeed();
+    }
+
+    function renderFeed() {
+        const feed = $("feed");
+        if (events.length === 0) return;
+        feed.innerHTML = events.map((e) =>
+            '<div class="event ' + e.kind + '">' +
+                '<div class="event-icon">' + e.icon + "</div>" +
+                '<div class="event-body">' +
+                    '<div class="event-title">' + escapeHtml(e.title) + "</div>" +
+                    '<div class="event-meta">' + escapeHtml(e.detail) + "</div>" +
+                    '<div class="event-meta"><b>' + formatTime(e.date) + "</b> · " +
+                        formatDate(e.date) + " · " + timeAgo(e.date) + "</div>" +
+                "</div>" +
+            "</div>"
+        ).join("");
+    }
+
+    function onPossibleFall(m) {
+        possibleFalls[m.event_id] = {
+            name: m.name,
+            endsAt: Date.now() + (m.countdown_s || 15) * 1000,
+            state: "waiting",
+            cause: m.cause
+        };
+        addMarker(m.device_id, "#ffb020");
+        addEvent("possible", "⚠️", "Possible fall · " + m.name,
+            "Cause: " + (causeText[m.cause] || m.cause) + ". Asking if they are OK.",
+            new Date(m.timestamp));
+        renderPossible();
+        chime();
+    }
+
+    function onFallCancelled(m) {
+        const p = possibleFalls[m.event_id];
+        if (p) {
+            p.state = "ok";
+            setTimeout(() => { delete possibleFalls[m.event_id]; renderPossible(); }, 8000);
+        }
+        addEvent("okay", "✅", m.name + " is OK", "They answered “I'm OK”. No help needed.",
+            new Date(m.timestamp || Date.now()));
+        renderPossible();
+    }
+
+    function onCrashAlert(m) {
+        // Always confirm, even if this alert was already received before.
+        // The ACK says which copy (attempt) it confirms, so the sender knows.
+        send({ type: "ack", event_id: m.event_id, device_id: deviceId, name: getName(),
+               attempt: m.attempt || 1 });
+        if (seenAlerts.has(m.event_id)) {
+            addEvent("info", "≡", "Duplicate alert from " + m.name + " (attempt " + (m.attempt || "?") + ")",
+                "Same event_id already received: not ringing again, ACK sent again.", new Date());
+            return;
+        }
+        seenAlerts.add(m.event_id);
+
+        delete possibleFalls[m.event_id];
+        renderPossible();
+        addMarker(m.device_id, "#ff4757");
+
+        const reason = m.reason === "help_requested"
+            ? "Asked for help"
+            : m.reason === "no_response" ? "Did not answer “Are you okay?”" : "Alert";
+        const copy = m.attempt > 1 ? " · arrived on attempt " + m.attempt + " (retransmission)" : "";
+        addEvent("alert", "🚨", m.name + " needs help",
+            reason + " · " + (causeText[m.cause] || m.cause || "") + copy,
+            new Date(m.timestamp));
+        showAlarm(m, reason);
+    }
+
+    function renderPossible() {
+        const box = $("possibleBox");
+        box.innerHTML = "";
+        Object.values(possibleFalls).forEach((p) => {
+            const div = document.createElement("div");
+            if (p.state === "ok") {
+                div.className = "banner ok";
+                div.innerHTML = "<div>✅ " + escapeHtml(p.name) + " is OK<small>False alarm, nothing to do.</small></div>";
+            } else {
+                const left = Math.max(0, Math.ceil((p.endsAt - Date.now()) / 1000));
+                div.className = "banner warn";
+                div.innerHTML = "<div>⚠️ Possible fall: " + escapeHtml(p.name) +
+                    "<small>Waiting for their answer · " +
+                    (left > 0 ? left + " s left" : "no answer yet") + "</small></div>";
+            }
+            box.appendChild(div);
+        });
+    }
+
+    // ===================== Alarm screen =====================
+    function showAlarm(m, reason) {
+        shownAlert = m;
+        $("alarmTitle").textContent = m.name + " has fallen";
+        $("alarmReason").textContent = reason + (m.cause === "simulated" ? " (test)" : "");
+        const date = new Date(m.timestamp);
+        $("alarmTime").textContent = formatTime(date);
+        $("alarmDate").textContent = formatDate(date);
+        $("alarmAgo").textContent = timeAgo(date);
+
+        const where = $("alarmLocation");
+        if (m.latitude != null && m.longitude != null) {
+            const lat = m.latitude, lng = m.longitude;
+            const google = m.maps_url || ("https://www.google.com/maps/search/?api=1&query=" + lat + "," + lng);
+            const apple = "https://maps.apple.com/?ll=" + lat + "," + lng +
+                "&q=" + encodeURIComponent(m.name + " (FallAlert)");
+            where.innerHTML =
+                '<div class="info-value" style="margin-bottom:10px">' +
+                    lat.toFixed(5) + ", " + lng.toFixed(5) +
+                    (m.accuracy ? ' <span class="time-date">±' + m.accuracy + " m</span>" : "") +
+                "</div>" +
+                '<div class="map-buttons">' +
+                    '<a class="map-btn google" target="_blank" rel="noopener" href="' + google + '">🗺️ Google Maps</a>' +
+                    '<a class="map-btn apple" target="_blank" rel="noopener" href="' + apple + '">🍎 Apple Maps</a>' +
+                    '<button class="map-btn full" id="shareButton" type="button">🔗 Share location link</button>' +
+                "</div>";
+            $("shareButton").onclick = function () {
+                const text = m.name + " may have fallen. Location: " + google;
+                if (navigator.share) {
+                    navigator.share({ title: "FallAlert", text: text, url: google }).catch(() => {});
+                } else if (navigator.clipboard) {
+                    navigator.clipboard.writeText(google).then(() => {
+                        $("shareButton").textContent = "✓ Link copied";
+                    });
+                }
+            };
+        } else {
+            where.innerHTML = '<div class="info-value">📍 Location not available</div>' +
+                '<div class="event-meta">The phone could not get a GPS position (permission or signal).</div>';
+        }
+
+        $("alarmOverlay").classList.remove("hidden");
+        startAlarm();
+    }
+
+    // Refresh countdowns and "x s ago" every second
+    setInterval(function () {
+        renderPossible();
+        renderFeed();
+        if (shownAlert) $("alarmAgo").textContent = timeAgo(new Date(shownAlert.timestamp));
+    }, 1000);
+
+    // ===================== Live chart + packet loss =====================
+    const canvas = $("chart");
+    const ctx = canvas.getContext("2d");
+    // device_id -> { name, color, points: [{t, v, gap}], lastSeq, lost, window: [{t, seq}], lostMarks: [t] }
+    const series = {};
+    const markers = [];  // { device, t, color }
+    let colorIndex = 0;
+
+    function addChartPoint(m) {
+        let s = series[m.device_id];
+        if (!s) {
+            s = series[m.device_id] = {
+                name: m.name, color: COLORS[colorIndex++ % COLORS.length], points: [],
+                lastSeq: null, lost: 0, received: 0, window: [], lostMarks: []
+            };
+        }
+        s.name = m.name;
+        const now = Date.now();
+        let gap = false;
+        if (typeof m.seq === "number") {
+            if (s.lastSeq !== null && m.seq <= s.lastSeq) return;   // late/duplicate copy: ignore
+            if (s.lastSeq !== null && m.seq > s.lastSeq + 1) {
+                // Sequence numbers jumped: the messages in between were lost
+                const missing = m.seq - s.lastSeq - 1;
+                s.lost += missing;
+                gap = true;
+                for (let i = 0; i < Math.min(missing, 20); i++) s.lostMarks.push(now);
+            }
+            s.lastSeq = m.seq;
+            s.received += 1;
+            s.window.push({ t: now, seq: m.seq });
+        }
+        s.points.push({ t: now, v: m.mag, gap: gap });
+    }
+
+    // Loss over the last 10 s: 1 - received / expected (expected from the sequence numbers)
+    function recentLoss(s, now) {
+        s.window = s.window.filter((p) => now - p.t <= LOSS_WINDOW_MS);
+        if (s.window.length < 2) return null;
+        const expected = s.window[s.window.length - 1].seq - s.window[0].seq + 1;
+        return Math.max(0, 1 - s.window.length / expected);
+    }
+
+    function addMarker(device, color) {
+        markers.push({ device, t: Date.now(), color });
+    }
+
+    function drawChart() {
+        const dpr = window.devicePixelRatio || 1;
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+            canvas.width = w * dpr;
+            canvas.height = h * dpr;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+
+        const now = Date.now();
+        const from = now - CHART_SECONDS * 1000;
+        const left = 30, right = 8, top = 8, bottom = 18;
+        const pw = w - left - right, ph = h - top - bottom;
+
+        // drop old data
+        Object.values(series).forEach((s) => {
+            s.points = s.points.filter((p) => p.t >= from - 1000);
+            s.lostMarks = s.lostMarks.filter((t) => t >= from);
+        });
+        while (markers.length && markers[0].t < from) markers.shift();
+
+        let maxV = 50;
+        Object.values(series).forEach((s) => s.points.forEach((p) => { if (p.v > maxV) maxV = p.v; }));
+        maxV = Math.ceil(maxV / 10) * 10;
+
+        const x = (t) => left + ((t - from) / (CHART_SECONDS * 1000)) * pw;
+        const y = (v) => top + ph - (v / maxV) * ph;
+
+        // grid
+        ctx.font = "11px -apple-system, Segoe UI, Roboto, sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (let v = 0; v <= maxV; v += 10) {
+            ctx.strokeStyle = "rgba(255,255,255,0.06)";
+            ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(left, y(v)); ctx.lineTo(w - right, y(v)); ctx.stroke();
+            ctx.fillStyle = "#8a93b0";
+            ctx.fillText(v, left - 6, y(v));
+        }
+        ctx.textAlign = "left";
+        ctx.textBaseline = "alphabetic";
+        ctx.fillText("−" + CHART_SECONDS + " s", left, h - 3);
+        ctx.textAlign = "right";
+        ctx.fillText("now", w - right, h - 3);
+
+        // thresholds
+        [[SPIKE_THRESHOLD, "impact", "rgba(255,176,32,0.7)"], [SHAKE_THRESHOLD, "shake", "rgba(255,71,87,0.7)"]]
+            .forEach(([v, label, color]) => {
+                ctx.strokeStyle = color;
+                ctx.setLineDash([5, 5]);
+                ctx.beginPath(); ctx.moveTo(left, y(v)); ctx.lineTo(w - right, y(v)); ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = color;
+                ctx.textAlign = "left";
+                ctx.fillText(label, left + 4, y(v) - 4);
+            });
+
+        // event markers (possible fall / alert)
+        markers.forEach((mk) => {
+            ctx.strokeStyle = mk.color;
+            ctx.lineWidth = 2;
+            ctx.beginPath(); ctx.moveTo(x(mk.t), top); ctx.lineTo(x(mk.t), top + ph); ctx.stroke();
+        });
+
+        // lines (broken where messages were lost)
+        Object.values(series).forEach((s) => {
+            if (s.points.length < 2) return;
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 2;
+            ctx.lineJoin = "round";
+            ctx.beginPath();
+            s.points.forEach((p, i) => {
+                const px = Math.max(left, x(p.t));
+                if (i === 0 || p.gap) ctx.moveTo(px, y(p.v)); else ctx.lineTo(px, y(p.v));
+            });
+            ctx.stroke();
+            // a small red tick at the bottom for every lost message
+            ctx.strokeStyle = "rgba(255,71,87,0.9)";
+            ctx.lineWidth = 2;
+            s.lostMarks.forEach((t) => {
+                ctx.beginPath(); ctx.moveTo(x(t), top + ph); ctx.lineTo(x(t), top + ph - 8); ctx.stroke();
+            });
+        });
+
+        renderLegend(now);
+    }
+
+    function renderLegend(now) {
+        const active = Object.values(series).filter((s) => s.points.length);
+        const legend = $("legend");
+        if (active.length === 0) {
+            legend.innerHTML = '<span class="empty">Waiting for a sender to start detection…</span>';
+            return;
+        }
+        legend.innerHTML = active.map((s) => {
+            const last = s.points[s.points.length - 1];
+            const live = now - last.t < 2000;
+            const loss = recentLoss(s, now);
+            const lossText = loss === null ? "" :
+                ' <span class="legend-loss' + (loss > 0 ? " bad" : "") + '">· loss ' +
+                Math.round(loss * 100) + "% (" + s.lost + " lost)</span>";
+            return '<span class="legend-item"><span class="legend-swatch" style="background:' + s.color + '"></span>' +
+                escapeHtml(s.name) + ' <span class="legend-value">' +
+                (live ? last.v.toFixed(1) : "paused") + "</span>" + lossText + "</span>";
+        }).join("");
+    }
+
+    setInterval(drawChart, 100);
+</script>
+</body>
+</html>

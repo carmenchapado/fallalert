@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0a0e1a">
+    <title>FallAlert · Network dashboard</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app wide">
+
+    <header class="header">
+        <div class="brand">
+            <div class="logo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>
+            </div>
+            <div>
+                <h1>FallAlert</h1>
+                <div class="role">Network dashboard</div>
+            </div>
+        </div>
+        <div class="conn" id="conn"><span class="dot"></span><span id="connText">Connecting…</span></div>
+    </header>
+
+    <div class="dash-grid">
+
+        <!-- Simulated bad network -->
+        <section class="card span-4">
+            <div class="card-title"><span>Network impairment</span><span>simulated at the server</span></div>
+            <div class="control">
+                <div class="control-head"><span>Packet loss</span><b id="lossValue">0%</b></div>
+                <input type="range" id="lossSlider" min="0" max="50" step="5" value="0">
+            </div>
+            <div class="control">
+                <div class="control-head"><span>Extra one-way delay</span><b id="delayValue">0 ms</b></div>
+                <input type="range" id="delaySlider" min="0" max="5000" step="100" value="0">
+            </div>
+            <div class="btn-row" style="margin-bottom:10px">
+                <button class="btn btn-ghost btn-small" id="dropAlertButton">✂ Drop next crash_alert</button>
+                <button class="btn btn-ghost btn-small" id="dropAckButton">✂ Drop next ACK</button>
+            </div>
+            <button class="btn btn-primary btn-small" id="resetButton">↺ Perfect network</button>
+            <p class="control-note">
+                WebSocket runs on TCP, which already retransmits lost segments, so the application
+                never sees real loss. The server drops or delays messages on purpose to show how
+                our own sequence numbers, ACKs and retransmissions react.
+            </p>
+        </section>
+
+        <!-- Totals -->
+        <section class="card span-8">
+            <div class="card-title"><span>Server traffic</span><span id="statsTime">--</span></div>
+            <div class="kpis" style="grid-template-columns: repeat(4, 1fr)">
+                <div class="kpi"><span>In</span><b id="kpiInMsgs">0</b><small>msg/s</small></div>
+                <div class="kpi"><span>Out</span><b id="kpiOutMsgs">0</b><small>msg/s</small></div>
+                <div class="kpi"><span>Throughput in</span><b id="kpiInBytes">0</b><small>kB/s</small></div>
+                <div class="kpi"><span>Throughput out</span><b id="kpiOutBytes">0</b><small>kB/s</small></div>
+                <div class="kpi"><span>Forwarded</span><b id="kpiForwarded">0</b></div>
+                <div class="kpi bad"><span>Dropped (simulated)</span><b id="kpiDropped">0</b></div>
+                <div class="kpi"><span>Delayed</span><b id="kpiDelayed">0</b></div>
+                <div class="kpi bad"><span>Heartbeat timeouts</span><b id="kpiTimeouts">0</b></div>
+            </div>
+        </section>
+
+        <!-- Devices -->
+        <section class="card span-12">
+            <div class="card-title"><span>Devices</span><span id="heartbeatNote">heartbeat: 1 ping/s</span></div>
+            <div class="table-wrap">
+                <table class="devices">
+                    <thead>
+                        <tr>
+                            <th>Device</th><th>Role</th><th>Status</th>
+                            <th>RTT</th><th>avg</th><th>min / max</th><th>jitter</th><th>TCP-style RTO</th>
+                            <th>in msg/s</th><th>out msg/s</th><th>in kB/s</th><th>out kB/s</th>
+                            <th>reconnects</th><th>queued</th>
+                        </tr>
+                    </thead>
+                    <tbody id="devices"><tr><td colspan="14" class="empty">No phones connected yet</td></tr></tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- RTT chart -->
+        <section class="card span-5">
+            <div class="card-title"><span>RTT per device</span><span>last 60 s</span></div>
+            <canvas class="rtt-chart" id="rttChart"></canvas>
+            <div class="chart-legend" id="rttLegend"></div>
+        </section>
+
+        <!-- Live traffic -->
+        <section class="card span-7">
+            <div class="card-title">
+                <span>Live traffic</span>
+                <span class="log-filters">
+                    <label><input type="checkbox" id="showAccel"> accel</label>
+                    <label><input type="checkbox" id="showEvents" checked> server log</label>
+                    <label><input type="checkbox" id="pauseLog"> pause</label>
+                </span>
+            </div>
+            <div class="traffic" id="traffic"><span class="empty">Waiting for messages…</span></div>
+        </section>
+    </div>
+</div>
+
+<script src="/static/net.js"></script>
+<script>
+    const TIME_ZONE = "America/Los_Angeles";
+    const COLORS = ["#4f8cff", "#ffb020", "#2ed47a", "#9b7bff", "#ff6b9a", "#2ec5d4"];
+    const RTT_SECONDS = 60;
+    const MAX_ROWS = 200;
+
+    const $ = (id) => document.getElementById(id);
+    const deviceId = "dashboard_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+
+    function escapeHtml(text) {
+        const div = document.createElement("div");
+        div.textContent = String(text === undefined || text === null ? "" : text);
+        return div.innerHTML;
+    }
+    function clock(date) {
+        const time = new Intl.DateTimeFormat("en-US", {
+            timeZone: TIME_ZONE, hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit"
+        }).format(date);
+        return time + "." + String(date.getMilliseconds()).padStart(3, "0");
+    }
+    const ms = (v) => FallNet.formatMs(v);
+    const num = (v, digits) => (v === undefined || v === null) ? "--" : Number(v).toFixed(digits);
+
+    const net = FallNet.createConnection({
+        register: () => ({ type: "register", role: "dashboard", device_id: deviceId, name: "Dashboard" }),
+        onMessage: handleMessage
+    });
+
+    function handleMessage(m) {
+        if (m.type === "stats") onStats(m);
+        else if (m.type === "impairment") onImpairment(m);
+        else if (m.type === "packet") addRow(packetRow(m), m.msg_type === "accel" ? "accel" : "packet");
+        else if (m.type === "server_event") addRow(eventRow(m), "event");
+    }
+
+    // ===================== Impairment controls =====================
+    let impairment = { loss_pct: 0, delay_ms: 0, drop_next_alert: 0, drop_next_ack: 0 };
+
+    function onImpairment(m) {
+        impairment = m;
+        $("lossSlider").value = m.loss_pct;
+        $("delaySlider").value = m.delay_ms;
+        $("lossValue").textContent = m.loss_pct + "%";
+        $("delayValue").textContent = m.delay_ms + " ms";
+        $("dropAlertButton").textContent = "✂ Drop next crash_alert" + (m.drop_next_alert ? " (" + m.drop_next_alert + " pending)" : "");
+        $("dropAckButton").textContent = "✂ Drop next ACK" + (m.drop_next_ack ? " (" + m.drop_next_ack + " pending)" : "");
+    }
+
+    function setImpairment(changes) {
+        net.send(Object.assign({ type: "set_impairment" }, changes), false);
+    }
+
+    $("lossSlider").oninput = () => { $("lossValue").textContent = $("lossSlider").value + "%"; };
+    $("delaySlider").oninput = () => { $("delayValue").textContent = $("delaySlider").value + " ms"; };
+    $("lossSlider").onchange = () => setImpairment({ loss_pct: Number($("lossSlider").value) });
+    $("delaySlider").onchange = () => setImpairment({ delay_ms: Number($("delaySlider").value) });
+    $("dropAlertButton").onclick = () => setImpairment({ drop_next_alert: (impairment.drop_next_alert || 0) + 1 });
+    $("dropAckButton").onclick = () => setImpairment({ drop_next_ack: (impairment.drop_next_ack || 0) + 1 });
+    $("resetButton").onclick = () => setImpairment({ loss_pct: 0, delay_ms: 0, drop_next_alert: 0, drop_next_ack: 0 });
+
+    // ===================== Stats (every second) =====================
+    const rttSeries = {};   // device_id -> { name, color, points: [{t, v}] }
+    let colorIndex = 0;
+
+    function colorFor(device) {
+        if (!rttSeries[device.device_id]) {
+            rttSeries[device.device_id] = { name: device.name, color: COLORS[colorIndex++ % COLORS.length], points: [] };
+        }
+        rttSeries[device.device_id].name = device.name;
+        return rttSeries[device.device_id].color;
+    }
+
+    function onStats(m) {
+        $("statsTime").textContent = clock(new Date(m.t));
+        $("heartbeatNote").textContent = "heartbeat: 1 ping/s · dead after " + m.heartbeat_timeout_s + " s of silence";
+        let inMsgs = 0, outMsgs = 0, inBytes = 0, outBytes = 0;
+        const now = Date.now();
+        const rows = m.devices.map((d) => {
+            const color = colorFor(d);
+            if (d.status !== "online") {
+                return '<tr class="gone"><td><span class="legend-swatch" style="display:inline-block;margin-right:8px;background:' + color + '"></span>' +
+                    escapeHtml(d.name) + "</td><td>" + d.role + '</td><td colspan="12"><span class="status gone"><span class="dot"></span>' +
+                    escapeHtml(d.reason) + " · " + d.gone_s + " s ago</span></td></tr>";
+            }
+            const n = d.net || {}, r = d.rate || {};
+            inMsgs += r.msgs_in || 0; outMsgs += r.msgs_out || 0;
+            inBytes += r.bytes_in || 0; outBytes += r.bytes_out || 0;
+            if (typeof n.rtt === "number") rttSeries[d.device_id].points.push({ t: now, v: n.rtt });
+            const stale = d.last_seen_s > 2;
+            const rto = (typeof n.srtt === "number") ? Math.max(1000, n.srtt + 4 * n.rttvar) : null;
+            return "<tr>" +
+                '<td><span class="legend-swatch" style="display:inline-block;margin-right:8px;background:' + color + '"></span>' + escapeHtml(d.name) + "</td>" +
+                "<td>" + d.role + "</td>" +
+                '<td><span class="status ' + (stale ? "stale" : "online") + '"><span class="dot"></span>' +
+                    (stale ? "silent " + d.last_seen_s.toFixed(0) + " s" : "online") + "</span></td>" +
+                "<td><b>" + ms(n.rtt) + "</b></td>" +
+                "<td>" + ms(n.avg) + "</td>" +
+                "<td>" + ms(n.min) + " / " + ms(n.max) + "</td>" +
+                "<td>" + ms(n.jitter) + "</td>" +
+                "<td>" + ms(rto) + "</td>" +
+                "<td>" + num(r.msgs_in, 0) + "</td>" +
+                "<td>" + num(r.msgs_out, 0) + "</td>" +
+                "<td>" + num((r.bytes_in || 0) / 1000, 2) + "</td>" +
+                "<td>" + num((r.bytes_out || 0) / 1000, 2) + "</td>" +
+                "<td>" + (n.reconnects || 0) + "</td>" +
+                "<td>" + (n.queued || 0) + "</td>" +
+                "</tr>";
+        });
+        $("devices").innerHTML = rows.length ? rows.join("") :
+            '<tr><td colspan="14" class="empty">No phones connected yet</td></tr>';
+
+        $("kpiInMsgs").textContent = num(inMsgs, 0);
+        $("kpiOutMsgs").textContent = num(outMsgs, 0);
+        $("kpiInBytes").textContent = num(inBytes / 1000, 2);
+        $("kpiOutBytes").textContent = num(outBytes / 1000, 2);
+        $("kpiForwarded").textContent = m.counters.forwarded;
+        $("kpiDropped").textContent = m.counters.dropped;
+        $("kpiDelayed").textContent = m.counters.delayed;
+        $("kpiTimeouts").textContent = m.counters.timeouts;
+        onImpairment(m.impairment);
+    }
+
+    // ===================== RTT chart =====================
+    const canvas = $("rttChart");
+    const ctx = canvas.getContext("2d");
+
+    function drawRtt() {
+        const dpr = window.devicePixelRatio || 1;
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+            canvas.width = w * dpr;
+            canvas.height = h * dpr;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        const now = Date.now(), from = now - RTT_SECONDS * 1000;
+        const left = 46, right = 8, top = 8, bottom = 18;
+        const pw = w - left - right, ph = h - top - bottom;
+
+        let maxV = 100;
+        Object.values(rttSeries).forEach((s) => {
+            s.points = s.points.filter((p) => p.t >= from - 2000);
+            s.points.forEach((p) => { if (p.v > maxV) maxV = p.v; });
+        });
+        const step = maxV > 2000 ? 1000 : maxV > 1000 ? 500 : maxV > 400 ? 100 : 50;
+        maxV = Math.ceil(maxV * 1.1 / step) * step;
+        const x = (t) => left + ((t - from) / (RTT_SECONDS * 1000)) * pw;
+        const y = (v) => top + ph - (v / maxV) * ph;
+
+        ctx.font = "11px -apple-system, Segoe UI, Roboto, sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (let v = 0; v <= maxV; v += step) {
+            ctx.strokeStyle = "rgba(255,255,255,0.06)";
+            ctx.beginPath(); ctx.moveTo(left, y(v)); ctx.lineTo(w - right, y(v)); ctx.stroke();
+            ctx.fillStyle = "#8a93b0";
+            ctx.fillText(v + " ms", left - 6, y(v));
+        }
+        ctx.textBaseline = "alphabetic";
+        ctx.textAlign = "left";
+        ctx.fillText("−" + RTT_SECONDS + " s", left, h - 3);
+        ctx.textAlign = "right";
+        ctx.fillText("now", w - right, h - 3);
+
+        const legend = [];
+        Object.values(rttSeries).forEach((s) => {
+            if (!s.points.length) return;
+            legend.push('<span class="legend-item"><span class="legend-swatch" style="background:' + s.color + '"></span>' +
+                escapeHtml(s.name) + ' <span class="legend-value">' + ms(s.points[s.points.length - 1].v) + "</span></span>");
+            if (s.points.length < 2) return;
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 2;
+            ctx.lineJoin = "round";
+            ctx.beginPath();
+            s.points.forEach((p, i) => {
+                const px = Math.max(left, x(p.t));
+                // break the line if a device stopped reporting for a while
+                if (i === 0 || p.t - s.points[i - 1].t > 3000) ctx.moveTo(px, y(p.v)); else ctx.lineTo(px, y(p.v));
+            });
+            ctx.stroke();
+        });
+        $("rttLegend").innerHTML = legend.join("") || '<span class="empty">No RTT samples yet</span>';
+    }
+    setInterval(drawRtt, 500);
+
+    // ===================== Live traffic log =====================
+    const rows = [];   // newest first: { kind, html }
+    let dirty = false;
+
+    function statusHtml(status) {
+        if (status === "ok") return '<span class="ok">✓</span>';
+        if (status === "delayed") return '<span class="delayed">⏳ delayed</span>';
+        if (status === "dropped") return '<span class="dropped">✗ dropped</span>';
+        return '<span class="dropped">✗ ' + escapeHtml(status) + "</span>";
+    }
+
+    function packetRow(m) {
+        const to = m.to.length
+            ? m.to.map((d) => escapeHtml(d.name) + " " + statusHtml(d.status)).join(", ")
+            : '<span class="dropped">nobody (no receivers)</span>';
+        const extra = [];
+        if (m.seq !== null && m.seq !== undefined) extra.push("seq " + m.seq);
+        if (m.attempt) extra.push("attempt " + m.attempt);
+        extra.push(m.bytes + " B");
+        return '<div class="row ' + escapeHtml(m.msg_type) + '">' +
+            '<span class="row-time">' + clock(new Date(m.t)) + "</span>" +
+            "<span><span class=\"type\">" + escapeHtml(m.msg_type) + "</span> " +
+            escapeHtml(m.from) + " → server → " + to +
+            ' <span class="meta">· ' + extra.join(" · ") + "</span></span></div>";
+    }
+
+    function eventRow(m) {
+        return '<div class="row event ' + escapeHtml(m.kind) + '">' +
+            '<span class="row-time">' + clock(new Date(m.t)) + "</span>" +
+            "<span>" + escapeHtml(m.text) + "</span></div>";
+    }
+
+    function addRow(html, kind) {
+        rows.unshift({ kind: kind, html: html });
+        if (rows.length > MAX_ROWS) rows.pop();
+        dirty = true;
+    }
+
+    function renderLog() {
+        if (!dirty || $("pauseLog").checked) return;
+        dirty = false;
+        const showAccel = $("showAccel").checked, showEvents = $("showEvents").checked;
+        const visible = rows.filter((r) =>
+            (r.kind !== "accel" || showAccel) && (r.kind !== "event" || showEvents)).slice(0, 80);
+        $("traffic").innerHTML = visible.length ? visible.map((r) => r.html).join("") :
+            '<span class="empty">Waiting for messages…</span>';
+    }
+    $("showAccel").onchange = $("showEvents").onchange = $("pauseLog").onchange = () => { dirty = true; renderLog(); };
+    setInterval(renderLog, 250);
+</script>
+</body>
+</html>
