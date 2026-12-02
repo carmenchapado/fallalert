@@ -17,7 +17,7 @@ HEARTBEAT_TIMEOUT_S = 5
 STATS_INTERVAL_S = 1          # how often the dashboard gets fresh numbers
 GONE_VISIBLE_S = 60           # how long a lost device stays listed on the dashboard
 MAX_DELAY_MS = 5000
-MAX_LOSS_PCT = 90
+MAX_LOSS_PCT = 50
 
 # device_id -> {"websocket", "role" ("sender"/"receiver"/"dashboard"), "name",
 #               "last_seen", "net", traffic counters...}

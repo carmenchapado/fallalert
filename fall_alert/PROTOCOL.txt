@@ -234,7 +234,7 @@ delay do, the server simulates them when it forwards messages.
   { "type": "set_impairment", "loss_pct": 30, "delay_ms": 500,
     "drop_next_alert": 1, "drop_next_ack": 0 }
 
-  loss_pct         0-90. Each forwarded message (accel, possible_fall,
+  loss_pct         0-50. Each forwarded message (accel, possible_fall,
                    fall_cancelled, crash_alert, ack) is dropped with this
                    probability, independently for every receiver (link).
   delay_ms         0-5000. Extra one-way delay added to everything the
